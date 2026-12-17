@@ -60,9 +60,10 @@ Why this shape:
 | `supabase/functions/matchmaking/` | Edge Function between the page and the Edgegap matchmaker. |
 | `supabase/functions/report-match/` | Edge Function the game server posts results to. |
 | `supabase/config.toml` | Anonymous sign-ins on, JWT check done by the functions themselves. |
-| `edgegap/matchmaker-config.json` | Matchmaker config to upload in the Edgegap dashboard. |
+| `edgegap/matchmaker-config.json` | Matchmaker config (created by `scripts/edgegap-setup.mjs`, or uploaded in the dashboard). |
+| `scripts/edgegap-setup.mjs` | Edgegap API setup: registry, image push, app version, matchmaker. |
 | `Dockerfile` | Game server image. |
-| `tools/` | Static file server, local test, end-to-end test. |
+| `tools/` | Static file server, local test, end-to-end test, matchmaker round trip. |
 
 ## Quick start (local, no accounts)
 
@@ -122,37 +123,77 @@ You can also check the local server against Supabase without Edgegap: `SUPABASE_
 
 ## Host the game server on Edgegap
 
-You need an [Edgegap account](https://app.edgegap.com) and Docker.
+You need an [Edgegap account](https://app.edgegap.com), an [API token](https://app.edgegap.com) (Account → API tokens) and Docker.
+
+### Set up with the API
+
+One script does steps 3 to 5 through the Edgegap API: it creates your registry, builds and pushes the image with short-lived registry credentials (deleted afterwards), creates the application and a version named after the build time, and creates and starts the matchmaker from [`edgegap/matchmaker-config.json`](edgegap/matchmaker-config.json) on the free tier. Running it again reuses what exists.
+
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"
+SUPABASE_URL=https://<project-ref>.supabase.co node scripts/edgegap-setup.mjs
+```
+
+```powershell
+$env:EDGEGAP_API_TOKEN = "token <your API token>"
+$env:SUPABASE_URL = "https://<project-ref>.supabase.co"
+node scripts/edgegap-setup.mjs
+```
+
+It needs Node.js 22 or newer and Docker. At the end it prints the `npx supabase secrets set ...` command for step 6, with the matchmaker URL, its token and a generated `GAME_SERVER_SECRET` (printed only, never written to a file). Options: `--name` (matchmaker, default `sumo-supabase`), `--app`, `--tag`, `--secret`, `--skip-build`, `--no-matchmaker`, `--delete` (stops and removes the matchmaker). `node tools/mm-roundtrip.mjs` then checks the Edgegap side alone: two players queue, land on one deployment, play a match and the server stops itself (run the script without `SUPABASE_URL` for that check).
+
+Prefer the dashboard? **Container Registry**, **Applications** and **Matchmaker** in [app.edgegap.com](https://app.edgegap.com) do the same. Steps 3 to 5 show the API calls the script makes.
 
 ### 3. Push the image
 
 ```bash
-docker login registry.edgegap.com
-docker build --platform linux/amd64 -t registry.edgegap.com/<project>/sumo-supabase:<tag> .
-docker push registry.edgegap.com/<project>/sumo-supabase:<tag>
+API=https://api.edgegap.com; AUTH="Authorization: $EDGEGAP_API_TOKEN"
+REG=$(curl -s -X POST $API/v3/container-registry -H "$AUTH")                       # idempotent, returns registry_host + project
+CRED=$(curl -s -X POST $API/v3/container-registry/short-lived-credentials -H "$AUTH" -H 'Content-Type: application/json' -d '{"label":"sumo-supabase"}')
+# username, secret and id are in $CRED; log in with the secret on stdin
+echo "<secret>" | docker login registry.edgegap.com --username "<username>" --password-stdin
+TAG=$(date -u +%Y%m%d-%H%M)
+docker build --platform linux/amd64 -t registry.edgegap.com/<project>/sumo-supabase:$TAG .
+docker push registry.edgegap.com/<project>/sumo-supabase:$TAG
+curl -s -X DELETE $API/v3/container-registry/short-lived-credentials/<id> -H "$AUTH"
 ```
 
-Use your Container Registry credentials and project from the dashboard (**Container Registry**). Tag with the build time (`date -u +%Y%m%d-%H%M`), never `latest`.
+Tag with the build time, never `latest`.
 
 ### 4. Create the application and version
 
-Dashboard → **Applications** → **Create application** (e.g. `sumo-supabase`), then a version named after the tag:
+```bash
+curl -s -X POST $API/v1/app -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"sumo-supabase","is_active":true,"image":"<base64 icon>"}'
+curl -s -X POST $API/v1/app/sumo-supabase/version -H "$AUTH" -H 'Content-Type: application/json' -d '{
+  "name":"'$TAG'","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap",
+  "docker_image":"<project>/sumo-supabase","docker_tag":"'$TAG'","req_cpu":256,"req_memory":512,"req_video":0,"max_duration":30,
+  "ports":[{"port":7777,"protocol":"WS","to_check":false,"tls_upgrade":true,"name":"gameport"}],
+  "envs":[{"key":"SUPABASE_URL","value":"https://<project-ref>.supabase.co","is_hidden":false},
+          {"key":"GAME_SERVER_SECRET","value":"<long random string>","is_hidden":true},
+          {"key":"REQUIRE_TICKET","value":"1","is_hidden":false}]}'
+```
 
 | Setting | Value |
 |---|---|
-| Image | `registry.edgegap.com` / `<project>/sumo-supabase` / `<tag>`, with your registry credentials |
 | Port | `7777`, protocol **WS**, name `gameport`, **TLS Upgrade on** |
 | vCPU / memory | 0.25 vCPU / 512 MB |
 | Max duration | 30 minutes (a safety net: the server stops itself) |
-| Environment variables | `SUPABASE_URL` = `https://<project-ref>.supabase.co` · `GAME_SERVER_SECRET` = a long random string (mark it secret) · `REQUIRE_TICKET` = `1` |
+| Environment variables | `SUPABASE_URL` = `https://<project-ref>.supabase.co` · `GAME_SERVER_SECRET` = a long random string (hidden) · `REQUIRE_TICKET` = `1` |
 
-Edgegap shows env var values in the dashboard unless you hide them: tick **hidden** on `GAME_SERVER_SECRET`. Generate the secret with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` and keep it for step 6.
+Generate the secret with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` and keep it for step 6.
 
 Optional timers: `WAIT_SECONDS` (15), `COUNTDOWN_SECONDS` (3), `RESULTS_SECONDS` (12), `MATCH_SECONDS` (180), `FIRST_JOIN_TIMEOUT_S` (120), `EMPTY_TIMEOUT_S` (30).
 
 ### 5. Create the matchmaker
 
-Edit [`edgegap/matchmaker-config.json`](edgegap/matchmaker-config.json): set `application.name` and `application.version` to yours. Dashboard → **Matchmaker** → **Create matchmaker** → upload it → **Create and Start**. Copy the **API URL** and **Auth Token**.
+[`edgegap/matchmaker-config.json`](edgegap/matchmaker-config.json) is the config; set `application.name` and `application.version` to yours, then:
+
+```bash
+curl -s -X POST $API/v3/managed-services/matchmaking/instances -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"name":"sumo-supabase","config":<contents of edgegap/matchmaker-config.json>,"tier":"free","location":null,"service_version":"3.3.3"}'
+curl -s -X POST $API/v3/managed-services/matchmaking/instances/<id>/start -H "$AUTH"
+curl -s $API/v3/managed-services/matchmaking/instances/<id>/access -H "$AUTH"      # url + token
+```
 
 The profile (`sumo`) is free-for-all, 2 to 8 players, and lets a lone player in after 20 seconds (bots fill the ring). The browser never calls the matchmaker, so `allowed_cors_origins` doesn't need your page's origin.
 
@@ -246,7 +287,7 @@ Anonymous sign-ins are rate-limited per IP (30 per hour by default, `[auth.rate_
 |---|---|
 | "Supabase sign-in failed: Anonymous sign-ins are disabled" | `npx supabase config push`, or turn them on in Authentication → Sign In / Providers. |
 | Find Match: "Function exited due to an error" | A secret is missing: the function logs (dashboard → Edge Functions → matchmaking → Logs) say which. `npx supabase secrets set ...` (step 6); no redeploy needed. |
-| Find Match: "Matchmaker: HTTP 401" | Wrong `EDGEGAP_MM_TOKEN`: use the matchmaker's Auth Token, not your Edgegap API token. |
+| Find Match: "Matchmaker: HTTP 401" | Wrong `EDGEGAP_MM_TOKEN`: use the token the setup script printed (matchmaker `/access`), not your Edgegap API token. |
 | Stuck on "Searching for players..." then "No match found in time" | Matchmaker stopped, or its profile points at a version that doesn't exist. Check the matchmaker page in the dashboard. |
 | "Not signed in: ..." when connecting | The server's `SUPABASE_URL` doesn't match the page's project, or the token expired mid-session (reload the page). |
 | "Unknown matchmaker ticket" | `REQUIRE_TICKET=1` and the player joined without a ticket (e.g. `?server=` direct mode). |
